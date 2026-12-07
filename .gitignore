@@ -1,0 +1,13 @@
+data/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+.vscode/
+*.keras
+*.joblib
+*.npz
+
+# kept locally only
+AI_project.ipynb
+*.pdf

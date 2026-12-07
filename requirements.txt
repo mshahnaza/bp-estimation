@@ -1,0 +1,9 @@
+wfdb
+requests
+numpy
+scipy
+pandas
+matplotlib
+scikit-learn
+joblib
+tensorflow>=2.16
