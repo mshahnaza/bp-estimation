@@ -141,5 +141,11 @@ def download_records(force=False):
             if len(chosen) >= N_RECORDS:
                 break
     chosen = chosen[:N_RECORDS]
-    RECORDS_FILE.write_text(json.dumps(chosen))
+    # a record that failed only because of the network may be usable, so the choice is
+    # saved only when every checked record got a final answer
+    failed = [rid for rid in ids[:start + len(chunk)] if log[rid] == "error"]
+    if failed:
+        print(f"{len(failed)} records failed because of the network, run again to retry them")
+    else:
+        RECORDS_FILE.write_text(json.dumps(chosen))
     return chosen
