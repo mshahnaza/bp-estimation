@@ -1,7 +1,7 @@
 import numpy as np
 from scipy.signal import butter, find_peaks, sosfiltfilt
 
-from config import FS
+from config import FS, LABEL_MAX_STD
 
 
 def bandpass(x, lo, hi, order=3):
@@ -32,6 +32,9 @@ def get_labels(abp):
     peaks, _ = find_peaks(abp, distance=int(0.4 * FS), prominence=10)
     troughs, _ = find_peaks(-abp, distance=int(0.4 * FS), prominence=10)
     if len(peaks) < 3 or len(troughs) < 3:
+        return None
+    # a damped or flushed arterial line gives unstable beats
+    if np.std(abp[peaks]) > LABEL_MAX_STD or np.std(abp[troughs]) > LABEL_MAX_STD:
         return None
     sbp, dbp = np.median(abp[peaks]), np.median(abp[troughs])
     if not (80 <= sbp <= 200 and 40 <= dbp <= 120 and 20 <= sbp - dbp <= 100):
