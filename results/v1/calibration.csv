@@ -1,0 +1,6 @@
+,SBP no calibration,DBP no calibration,SBP calibrated,DBP calibrated
+Mean baseline,22.80,10.72,13.30,6.65
+RF PPG-only,23.03,12.35,17.33,8.68
+RF ECG+PPG,21.55,12.01,16.38,8.29
+LSTM-GRU PPG-only,23.11,11.80,14.81,7.43
+LSTM-GRU fusion,22.63,11.99,13.99,6.97
