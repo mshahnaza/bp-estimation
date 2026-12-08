@@ -77,6 +77,14 @@ Open `notebooks/colab_main.ipynb` from GitHub (File, Open notebook, GitHub tab),
 runtime (Runtime, Change runtime type, T4 GPU) and run all cells. The code is cloned to
 `MyDrive/bp-estimation`, data and models are kept in `MyDrive/bp`.
 
+## Run in Kaggle
+
+Create a notebook, File, Import Notebook, and give the GitHub link of
+`notebooks/colab_main.ipynb`. In the notebook settings turn on Internet (needs a verified phone
+number) and a GPU accelerator. Use Save Version, Save and Run All, so the run continues in the
+background. Code and data are kept in `/kaggle/working`; when the run is done, download
+`bp/results` from the Output tab.
+
 ## Run locally
 
 ```
