@@ -1,89 +1,71 @@
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.stats import wilcoxon
 from tensorflow import keras
 
-from config import CAL_SEC, CV_DIR, FS, NETWORKS, NOISE_KINDS, NOISE_LEVELS, RESULTS_DIR, WIN
-from src.dataset import cv_splits, normalize_signals, prepare
+from config import (CONFIGS, CV_DIR, FS, NOISE_KINDS, NOISE_TARGETS, PPG_FEATS, RESULTS_DIR,
+                    SETTINGS)
+from src.dataset import cv_splits, make_part, prepare, set_base
 from src.evaluate import mae
-from src.features import get_features
+from src.noise import add_noise, augmented_data, noise_conditions, noisy_test_data
 from src.preprocessing import bandpass
-from src.train import predict_network, run_split
+from src.train import predict_all, run_fold
 
 
-def add_noise(x, kind, level, rng):
-    """Noise scaled to level times the std of the clean window."""
-    s, n = x.std(), len(x)
-    if kind == "gauss":
-        return x + rng.normal(0, level * s, n)
-    if kind == "motion":
-        # three random sines at 0.5-3 Hz: inside the PPG pass band, so filtering keeps them;
-        # sqrt(2/3) makes the std of their sum equal to level * s
-        t = np.arange(n) / FS
-        noise = sum(np.sin(2 * np.pi * rng.uniform(0.5, 3.0) * t + rng.uniform(0, 2 * np.pi))
-                    for _ in range(3))
-        return x + noise * level * s * np.sqrt(2 / 3)
-    noise = np.zeros(n)
-    for _ in range(2):
-        length = int(rng.uniform(0.2, 0.5) * FS)
-        start = rng.randint(0, n - length)
-        noise[start:start + length] += rng.choice([-1, 1]) * 3 * level * s
-    return x + noise
+def run_cv(data, config_names, with_noise=True, force=False):
+    """Patient-wise cross-validation of some configs in both settings.
 
-
-def noisy_windows(ds, kind, level, rng):
-    """Add noise to the test windows, filter again and recompute the features, as a device would.
-
-    If the features cannot be computed, the train mean is used.
+    Returns results[setting][config]: one dict per fold with the test labels, predictions,
+    training histories and the noise test.
     """
-    X = ds["X"]["test"]
-    Xn = np.empty_like(X)
-    F = np.tile(ds["F"]["train"].mean(axis=0), (len(X), 1))
-    failed = 0
-    for i in range(len(X)):
-        e = bandpass(add_noise(X[i, :, 0], kind, level, rng), 0.5, 40)
-        p = bandpass(add_noise(X[i, :, 1], kind, level, rng), 0.5, 8)
-        Xn[i, :, 0], Xn[i, :, 1] = e, p
-        f = get_features(e, p)
-        if f is None:
-            failed += 1
-        else:
-            F[i] = f
-    return normalize_signals(ds, Xn), ds["scaler"].transform(F), failed / len(X)
+    results = {s: {c: [] for c in config_names} for s in SETTINGS}
+    for k, split in enumerate(cv_splits(data)):
+        print(f"fold {k}")
+        aug, noisy = None, {}
+        for setting in SETTINGS:
+            ds = prepare(data, split, setting)
+            for c in config_names:
+                cfg = CONFIGS[c]
+                if cfg["augment"]:
+                    if aug is None:
+                        aug = augmented_data(data, split["train"], seed=k)
+                    ds["parts"]["train_aug"] = set_base(ds, make_part(aug, list(aug), setting))
+                folder = CV_DIR / setting / c / f"fold{k}"
+                models, histories, preds = run_fold(ds, cfg, folder, force)
+                test = ds["parts"]["test"]
+                fold = {"y": test["Y"], "groups": test["groups"], "preds": preds,
+                        "histories": histories}
+                if with_noise:
+                    fold["noise"] = noise_results(data, split, ds, models, cfg, folder, k, noisy,
+                                                  force)
+                results[setting][c].append(fold)
+                keras.backend.clear_session()
+    return results
 
 
-def noise_results(ds, networks, folder, seed, force=False):
+def noise_results(data, split, ds, models, cfg, folder, k, noisy, force=False):
+    """MAE of every model on the noisy test windows. noisy keeps the noisy windows of this
+    fold, so they are made once and shared by both settings and all configs."""
     path = folder / "noise.csv"
     if path.exists() and not force:
         return pd.read_csv(path)
     rows = []
-    for kind in NOISE_KINDS:
-        for j, level in enumerate(NOISE_LEVELS):
-            # level 0 goes through the same refiltering, so every curve starts from the same point
-            rng = np.random.RandomState(seed * 1000 + j)
-            Xn, Fn, failed = noisy_windows(ds, kind, level, rng)
-            for name, model in networks.items():
-                err = mae(ds["Y"]["test"], predict_network(name, model, ds, Xn, Fn))
-                rows.append({"noise": kind, "level": level, "model": name, "MAE SBP": err[0],
-                             "MAE DBP": err[1], "failed features %": 100 * failed})
+    for j, (kind, level, target) in enumerate(noise_conditions()):
+        if (kind, level, target) not in noisy:
+            noisy[kind, level, target] = noisy_test_data(data, split["test"], kind, level, target,
+                                                         seed=1000 * k + j)
+        part = set_base(ds, make_part(noisy[kind, level, target], split["test"], ds["setting"]))
+        failed = np.isnan(part["F"])
+        for name, p in predict_all(models, ds, part, cfg).items():
+            err = mae(part["Y"], p)
+            rows.append({"noise": kind, "level": level, "target": target, "model": name,
+                         "MAE SBP": err[0], "MAE DBP": err[1],
+                         "PPG features failed %": 100 * failed[:, 0].mean(),
+                         "ECG features failed %": 100 * failed[:, len(PPG_FEATS)].mean()})
     table = pd.DataFrame(rows)
     table.to_csv(path, index=False)
     return table
-
-
-def run_cv(data, force=False):
-    """Patient-wise cross-validation: all models and the noise test on every fold."""
-    folds = []
-    for k, split in enumerate(cv_splits(data)):
-        print(f"fold {k}")
-        ds = prepare(data, split)
-        folder = CV_DIR / f"fold{k}"
-        networks, _, preds = run_split(ds, folder, force)
-        noise = noise_results(ds, networks, folder, seed=k, force=force)
-        folds.append({"y": ds["Y"]["test"], "groups": ds["groups"]["test"], "T": ds["T"]["test"],
-                      "preds": preds, "noise": noise})
-        keras.backend.clear_session()
-    return folds
 
 
 def cv_table(folds):
@@ -91,10 +73,8 @@ def cv_table(folds):
     rows = {}
     for name in folds[0]["preds"]:
         per_fold = np.array([mae(f["y"], f["preds"][name]) for f in folds])
-        pooled = mae(np.concatenate([f["y"] for f in folds]),
-                     np.concatenate([f["preds"][name] for f in folds]))
         rows[name] = [f"{m:.2f} +- {s:.2f}" for m, s in zip(per_fold.mean(0), per_fold.std(0))]
-        rows[name] += [f"{v:.2f}" for v in pooled]
+        rows[name] += [f"{v:.2f}" for v in mae(pooled_y(folds), pooled(folds, name))]
     return pd.DataFrame(rows, index=["SBP, folds", "DBP, folds", "SBP, pooled",
                                      "DBP, pooled"]).T
 
@@ -103,58 +83,73 @@ def pooled(folds, name):
     return np.concatenate([f["preds"][name] for f in folds])
 
 
-def calibration_table(folds):
-    """Remove each test patient's mean offset, measured on the first CAL_SEC seconds.
+def pooled_y(folds):
+    return np.concatenate([f["y"] for f in folds])
 
-    Errors are measured only on windows after that time, with and without the correction.
-    For the mean baseline the corrected prediction is simply the patient's own mean BP
-    over the calibration period, which is the fair reference for calibrated models.
-    """
+
+def ablation_table(results, setting):
+    """Pooled MAE, SBP / DBP, of every model for every config."""
     rows = {}
-    for name in folds[0]["preds"]:
-        raw, cal = [], []
-        n_patients = 0
-        for f in folds:
-            y, p = f["y"], f["preds"][name]
-            for r in dict.fromkeys(f["groups"]):
-                idx = np.where(f["groups"] == r)[0]
-                t = f["T"][idx]
-                c, rest = idx[t + WIN / FS <= CAL_SEC], idx[t >= CAL_SEC]
-                if len(c) < 3 or len(rest) < 5:
-                    continue
-                offset = (y[c] - p[c]).mean(axis=0)
-                raw.append(np.abs(p[rest] - y[rest]))
-                cal.append(np.abs(p[rest] + offset - y[rest]))
-                n_patients += 1
-        rows[name] = np.concatenate([np.concatenate(raw).mean(0), np.concatenate(cal).mean(0)])
-    print(f"{n_patients} patients have enough windows before and after {CAL_SEC} s")
-    return pd.DataFrame(rows, index=["SBP no calibration", "DBP no calibration",
-                                     "SBP calibrated", "DBP calibrated"]).T.round(2)
+    for c, folds in results[setting].items():
+        rows[c] = {name: "{:.2f} / {:.2f}".format(*mae(pooled_y(folds), pooled(folds, name)))
+                   for name in folds[0]["preds"]}
+    return pd.DataFrame(rows).T
+
+
+def fusion_gain(folds, a, b):
+    """MAE of model a minus MAE of model b per test record: negative means a is better.
+
+    Records are the independent units here, not windows, so the Wilcoxon signed-rank test
+    is run on the per-record differences.
+    """
+    y, groups = pooled_y(folds), np.concatenate([f["groups"] for f in folds])
+    pa, pb = pooled(folds, a), pooled(folds, b)
+    diff = np.array([mae(y[groups == r], pa[groups == r]) - mae(y[groups == r], pb[groups == r])
+                     for r in dict.fromkeys(groups)])
+    rows = {}
+    for i, target in enumerate(["SBP", "DBP"]):
+        d = diff[:, i]
+        rows[target] = {"mean difference": d.mean(), "std": d.std(),
+                        "records where a is better": f"{(d < 0).sum()} of {len(d)}",
+                        "Wilcoxon p": wilcoxon(d).pvalue}
+    return pd.DataFrame(rows).T
 
 
 def noise_summary(folds):
     table = pd.concat([f["noise"] for f in folds])
-    return table.groupby(["noise", "level", "model"], sort=False).mean().round(2).reset_index()
+    keys = ["noise", "level", "target", "model"]
+    return table.groupby(keys, sort=False).mean(numeric_only=True).round(2).reset_index()
 
 
-def plot_noise(summary):
-    fig, axes = plt.subplots(2, len(NOISE_KINDS), figsize=(14, 7), sharey="row")
-    for j, kind in enumerate(NOISE_KINDS):
-        for name in NETWORKS:
-            rows = summary[(summary["noise"] == kind) & (summary["model"] == name)]
-            for i, target in enumerate(["SBP", "DBP"]):
-                axes[i, j].plot(rows["level"], rows[f"MAE {target}"], marker="o", label=name)
-                axes[i, j].set_title(f"{kind}, {target}")
-                axes[i, j].set_xlabel("noise level (share of signal std)")
-                axes[i, j].set_ylabel("MAE, mmHg")
-    axes[0, 0].legend()
+def plot_noise(summary, title, file):
+    """MAE against noise level. Every curve starts from the shared level 0 point."""
+    models = list(summary["model"].unique())
+    rows = [(t, target) for t in NOISE_TARGETS for target in ["SBP", "DBP"]]
+    fig, axes = plt.subplots(len(rows), len(NOISE_KINDS), figsize=(15, 3.2 * len(rows)),
+                             sharey="row", squeeze=False)
+    clean = summary[summary["noise"] == "none"]
+    for i, (t, target) in enumerate(rows):
+        for j, kind in enumerate(NOISE_KINDS):
+            ax = axes[i, j]
+            for name in models:
+                part = summary[(summary["noise"] == kind) & (summary["target"] == t) &
+                               (summary["model"] == name)]
+                part = pd.concat([clean[clean["model"] == name], part])
+                style = "--" if name in ("Mean baseline", "Calibration only") else "-"
+                ax.plot(part["level"], part[f"MAE {target}"], style, marker="o", label=name)
+            ax.set_title(f"{kind} on {'PPG only' if t == 'ppg' else 'ECG and PPG'}, {target}")
+            ax.set_xlabel("noise level (share of signal std)")
+            ax.set_ylabel("MAE, mmHg")
+    axes[0, 0].legend(fontsize=8)
+    fig.suptitle(title)
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / "noise_robustness.png", dpi=150)
+    fig.savefig(RESULTS_DIR / f"{file}.png", dpi=150)
     plt.show()
 
 
-def plot_noise_examples(ds, level=0.5):
-    p = ds["X"]["test"][0, :, 1]
+def plot_noise_examples(data, level=0.5):
+    w = next(iter(data.values()))
+    p = w["X"][0, :, 1]
     t = np.arange(len(p)) / FS
     rng = np.random.RandomState(0)
     fig, axes = plt.subplots(len(NOISE_KINDS), 1, figsize=(12, 7), sharex=True)

@@ -5,10 +5,10 @@ import numpy as np
 import pandas as pd
 import tensorflow as tf
 
-from config import FS, NETWORKS, RAW_DIR, RESULTS_DIR
+from config import FS, RAW_DIR, RESULTS_DIR
 from src.features import get_features
-from src.models import make_inputs
 from src.preprocessing import bandpass
+from src.train import network_inputs
 
 TARGETS = ["SBP", "DBP"]
 
@@ -20,11 +20,6 @@ def save(table, name):
 
 def mae(y, pred):
     return np.abs(pred - y).mean(axis=0)
-
-
-def mae_table(y, preds):
-    rows = {name: mae(y, p) for name, p in preds.items()}
-    return pd.DataFrame(rows, index=["MAE SBP", "MAE DBP"]).T.round(2)
 
 
 def per_patient_table(y, groups, preds):
@@ -70,14 +65,16 @@ def ms_per_call(fn, n=100):
     return (time.perf_counter() - t0) / n * 1000
 
 
-def timing_table(ds, networks):
+def timing_table(ds, cfg, networks):
     """Processing time of one 5 s window on the CPU of this machine."""
-    e, p = ds["X"]["test"][0, :, 0], ds["X"]["test"][0, :, 1]
+    part = ds["parts"]["test"]
+    e, p = part["X"][0, :, 0], part["X"][0, :, 1]
+    one = {key: v[:1] for key, v in part.items()}
     rows = {"filtering ECG+PPG": ms_per_call(lambda: (bandpass(e, 0.5, 40), bandpass(p, 0.5, 8))),
             "feature extraction": ms_per_call(lambda: get_features(e, p))}
     with tf.device("/CPU:0"):
         for name, model in networks.items():
-            x = make_inputs(ds["Xn"]["test"][:1], ds["Fn"]["test"][:1], **NETWORKS[name])
+            x = network_inputs(ds, one, cfg, name)
             fn = tf.function(lambda x, model=model: model(x, training=False))
             rows[f"{name} ({model.count_params()} parameters)"] = ms_per_call(lambda: fn(x))
     return pd.DataFrame({"ms per window": rows}).round(2)
@@ -94,17 +91,18 @@ def plot_segment(record_id, seconds=10):
     plt.show()
 
 
-def plot_labels(ds):
+def plot_labels(data):
+    Y = np.concatenate([w["Y"] for w in data.values()])
     fig, axes = plt.subplots(1, 2, figsize=(10, 3))
     for i, name in enumerate(TARGETS):
-        axes[i].hist(ds["Y"]["train"][:, i], 40)
-        axes[i].set_title(f"{name}, train windows (mmHg)")
-    fig.savefig(RESULTS_DIR / "train_labels.png", dpi=150, bbox_inches="tight")
+        axes[i].hist(Y[:, i], 40)
+        axes[i].set_title(f"{name}, all windows (mmHg)")
+    fig.savefig(RESULTS_DIR / "labels.png", dpi=150, bbox_inches="tight")
     plt.show()
 
 
-def plot_training_curves(histories):
-    fig, axes = plt.subplots(1, len(histories), figsize=(11, 3.5), squeeze=False)
+def plot_training_curves(histories, file="training_curves"):
+    fig, axes = plt.subplots(1, len(histories), figsize=(5 * len(histories), 3.5), squeeze=False)
     for ax, (name, history) in zip(axes[0], histories.items()):
         ax.plot(history["loss"], label="train")
         ax.plot(history["val_loss"], label="val")
@@ -112,5 +110,5 @@ def plot_training_curves(histories):
         ax.set_xlabel("epoch")
         ax.set_ylabel("Huber loss")
         ax.legend()
-    fig.savefig(RESULTS_DIR / "training_curves.png", dpi=150, bbox_inches="tight")
+    fig.savefig(RESULTS_DIR / f"{file}.png", dpi=150, bbox_inches="tight")
     plt.show()
