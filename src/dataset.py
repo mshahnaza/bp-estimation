@@ -1,14 +1,12 @@
-import json
-
 import numpy as np
 from sklearn.preprocessing import StandardScaler
 
-from config import (DATA_DIR, FS, MAX_WIN, N_FOLDS, RAW_DIR, SPLIT_SEED, STEP, TRAIN_FRAC, VAL_FRAC,
-                    WIN, WINDOWS_DIR)
+from config import (BASIC_FEATS, CAL_SEC, FEAT_NAMES, FS, MAX_WIN, MIN_CAL_WINDOWS,
+                    MIN_LATER_WINDOWS, N_FOLDS, PPG_FEATS, RAW_DIR, SPLIT_SEED, STEP, VAL_FRAC, WIN,
+                    WINDOWS_DIR)
 from src.features import get_features
 from src.preprocessing import clean, get_labels
 
-SPLIT_FILE = DATA_DIR / "split.json"
 KEYS = ["X", "F", "Y", "T"]
 
 
@@ -37,7 +35,9 @@ def record_windows(rid, force=False):
     path = WINDOWS_DIR / f"{rid}.npz"
     if path.exists() and not force:
         z = np.load(path)
-        return {key: z[key] for key in KEYS}
+        # windows saved with other features are made again
+        if "names" in z.files and list(z["names"]) == FEAT_NAMES:
+            return {key: z[key] for key in KEYS}
 
     z = np.load(RAW_DIR / f"{rid}.npz")
     X, F, Y, T = [], [], [], []
@@ -51,11 +51,28 @@ def record_windows(rid, force=False):
         T += [offset + t for t in Ts]
         offset += len(z[key]) / FS
     w = {"X": np.array(X, dtype="float32").reshape(-1, WIN, 2),
-         "F": np.array(F).reshape(-1, 6), "Y": np.array(Y).reshape(-1, 2), "T": np.array(T)}
+         "F": np.array(F).reshape(-1, len(FEAT_NAMES)), "Y": np.array(Y).reshape(-1, 2),
+         "T": np.array(T)}
     if len(w["X"]) > MAX_WIN:
         keep = np.linspace(0, len(w["X"]) - 1, MAX_WIN).astype(int)
         w = {key: v[keep] for key, v in w.items()}
-    np.savez_compressed(path, **w)
+    np.savez_compressed(path, names=FEAT_NAMES, **w)
+    return w
+
+
+def add_calibration(w):
+    """The first CAL_SEC seconds of a record stand for a cuff measurement at the start.
+
+    Ycal and Fcal are the mean BP and features of those windows; "later" marks the windows
+    after them, the only ones used in the calibrated setting.
+    """
+    t0 = w["T"].min()
+    cal = w["T"] + WIN / FS <= t0 + CAL_SEC
+    later = w["T"] >= t0 + CAL_SEC
+    w["cal_ok"] = cal.sum() >= MIN_CAL_WINDOWS and later.sum() >= MIN_LATER_WINDOWS
+    w["later"] = later
+    w["Ycal"] = w["Y"][cal].mean(axis=0) if cal.any() else np.full(2, np.nan)
+    w["Fcal"] = w["F"][cal].mean(axis=0) if cal.any() else np.full(len(FEAT_NAMES), np.nan)
     return w
 
 
@@ -64,25 +81,20 @@ def build_windows(records, force=False):
     for rid in records:
         w = record_windows(rid, force)
         if len(w["X"]):
-            data[rid] = w
+            data[rid] = add_calibration(w)
     n = [len(w["X"]) for w in data.values()]
+    n_cal = sum(w["cal_ok"] for w in data.values())
     print(f"{len(data)} of {len(records)} records have windows, {sum(n)} windows, "
-          f"{min(n)} to {max(n)} per record")
+          f"{min(n)} to {max(n)} per record; {n_cal} records can be used with calibration")
     return data
 
 
-def split_records(record_ids):
-    ids = sorted(record_ids)
-    np.random.RandomState(SPLIT_SEED).shuffle(ids)
-    n_train, n_val = int(TRAIN_FRAC * len(ids)), int(VAL_FRAC * len(ids))
-    return {"train": ids[:n_train], "val": ids[n_train:n_train + n_val],
-            "test": ids[n_train + n_val:]}
-
-
-def make_split(data):
-    split = split_records(data)
-    SPLIT_FILE.write_text(json.dumps(split, indent=2))
-    return split
+def subset(w, idx):
+    """Some windows of a record, keeping its calibration."""
+    out = dict(w)
+    for key in KEYS + ["later"]:
+        out[key] = w[key][idx]
+    return out
 
 
 def cv_splits(record_ids):
@@ -97,26 +109,75 @@ def cv_splits(record_ids):
     return splits
 
 
-def prepare(data, split):
-    """Join the windows of each part and normalize them with train statistics."""
-    ds = {key: {} for key in KEYS + ["groups"]}
-    for part, names in split.items():
+def make_part(data, records, setting):
+    """Join the windows of some records. In the calibrated setting only records with a
+    calibration and only the windows after it are used."""
+    rows = {key: [] for key in KEYS + ["Ycal", "Fcal", "groups"]}
+    for r in records:
+        w = data[r]
+        keep = np.ones(len(w["Y"]), bool)
+        if setting == "calibrated":
+            keep = w["later"] & w["cal_ok"]
+        n = int(keep.sum())
         for key in KEYS:
-            ds[key][part] = np.concatenate([data[r][key] for r in names])
-        ds["groups"][part] = np.concatenate([[r] * len(data[r]["Y"]) for r in names])
+            rows[key].append(w[key][keep])
+        rows["Ycal"].append(np.tile(w["Ycal"], (n, 1)))
+        rows["Fcal"].append(np.tile(w["Fcal"], (n, 1)))
+        rows["groups"].append(np.array([r] * n))
+    return {key: np.concatenate(v) for key, v in rows.items()}
 
-    ds["x_mean"] = ds["X"]["train"].mean(axis=(0, 1))
-    ds["x_std"] = ds["X"]["train"].std(axis=(0, 1))
-    ds["scaler"] = StandardScaler().fit(ds["F"]["train"])
-    ds["y_mean"] = ds["Y"]["train"].mean(axis=0)
-    ds["y_std"] = ds["Y"]["train"].std(axis=0)
 
-    ds["Xn"] = {part: normalize_signals(ds, x) for part, x in ds["X"].items()}
-    ds["Fn"] = {part: ds["scaler"].transform(f) for part, f in ds["F"].items()}
-    ds["train_ids"] = list(split["train"])
-    print({part: (len(split[part]), len(ds["Y"][part])) for part in split}, "(records, windows)")
+def prepare(data, split, setting):
+    """Parts of one split and the normalization constants, all taken from train only."""
+    ds = {"setting": setting, "parts": {p: make_part(data, split[p], setting) for p in split}}
+    train = ds["parts"]["train"]
+    ds["x_mean"], ds["x_std"] = train["X"].mean(axis=(0, 1)), train["X"].std(axis=(0, 1))
+    ds["f_mean"] = train["F"].mean(axis=0)
+    ds["scaler"] = StandardScaler().fit(train["F"])
+    ds["y_mean"], ds["y_std"] = train["Y"].mean(axis=0), train["Y"].std(axis=0)
+    for part in ds["parts"].values():
+        set_base(ds, part)
+    ds["d_std"] = (train["Y"] - train["base"]).std(axis=0)
+    ds["train_ids"] = sorted(set(train["groups"]))
+    print(setting, {p: (len(set(v["groups"])), len(v["Y"])) for p, v in ds["parts"].items()},
+          "(records, windows)")
     return ds
 
 
-def normalize_signals(ds, X):
-    return ((X - ds["x_mean"]) / ds["x_std"]).astype("float32")
+def set_base(ds, part):
+    """What a model adds its output to: the train mean BP, or the calibration BP."""
+    if ds["setting"] == "calibrated":
+        part["base"] = part["Ycal"]
+    else:
+        part["base"] = np.tile(ds["y_mean"], (len(part["Y"]), 1))
+    return part
+
+
+def feature_names(cfg, ecg_features):
+    names = BASIC_FEATS if cfg["features"] == "basic" else FEAT_NAMES
+    return [n for n in names if ecg_features or n in PPG_FEATS]
+
+
+def feature_inputs(ds, part, cfg, ecg_features):
+    """Normalized features; failed features (NaN) are replaced by the train mean.
+
+    With calibration the change of every feature since the calibration and the
+    calibration BP are added.
+    """
+    cols = [FEAT_NAMES.index(n) for n in feature_names(cfg, ecg_features)]
+    F = np.where(np.isnan(part["F"]), ds["f_mean"], part["F"])
+    Fn = ds["scaler"].transform(F)[:, cols]
+    if ds["setting"] == "absolute":
+        return Fn.astype("float32")
+    Fc = ds["scaler"].transform(part["Fcal"])[:, cols]
+    yc = (part["Ycal"] - ds["y_mean"]) / ds["y_std"]
+    return np.hstack([Fn, Fn - Fc, yc]).astype("float32")
+
+
+def signal_inputs(ds, X, cfg):
+    """Each window on its own scale, or one scale from the train data."""
+    if cfg["window_norm"]:
+        X = (X - X.mean(axis=1, keepdims=True)) / (X.std(axis=1, keepdims=True) + 1e-6)
+    else:
+        X = (X - ds["x_mean"]) / ds["x_std"]
+    return X.astype("float32")
