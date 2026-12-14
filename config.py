@@ -97,3 +97,7 @@ NOISE_KINDS = ["gauss", "motion", "spikes"]
 NOISE_LEVELS = [0.0, 0.25, 0.5, 1.0]
 NOISE_TARGETS = ["ppg", "both"]
 NOISE_MAX_WIN = 50
+
+# extra checks, added after the results of version 2 were known
+MIN_CORR_WINDOWS = 20
+BOOTSTRAP = 5000

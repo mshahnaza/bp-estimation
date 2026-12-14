@@ -37,20 +37,23 @@ def run_cv(data, config_names, with_noise=True, force=False):
                 fold = {"y": test["Y"], "groups": test["groups"], "preds": preds,
                         "histories": histories}
                 if with_noise:
-                    fold["noise"] = noise_results(data, split, ds, models, cfg, folder, k, noisy,
-                                                  force)
+                    fold["noise"], fold["noise_records"] = noise_results(
+                        data, split, ds, models, cfg, folder, k, noisy, force)
                 results[setting][c].append(fold)
                 keras.backend.clear_session()
     return results
 
 
 def noise_results(data, split, ds, models, cfg, folder, k, noisy, force=False):
-    """MAE of every model on the noisy test windows. noisy keeps the noisy windows of this
-    fold, so they are made once and shared by both settings and all configs."""
-    path = folder / "noise.csv"
-    if path.exists() and not force:
-        return pd.read_csv(path)
-    rows = []
+    """MAE of every model on the noisy test windows, over all windows and per record.
+
+    noisy keeps the noisy windows of this fold, so they are made once and shared by both
+    settings and all configs.
+    """
+    path, records_path = folder / "noise.csv", folder / "noise_records.csv"
+    if path.exists() and records_path.exists() and not force:
+        return pd.read_csv(path), pd.read_csv(records_path, dtype={"record": str})
+    rows, record_rows = [], []
     for j, (kind, level, target) in enumerate(noise_conditions()):
         if (kind, level, target) not in noisy:
             noisy[kind, level, target] = noisy_test_data(data, split["test"], kind, level, target,
@@ -63,9 +66,15 @@ def noise_results(data, split, ds, models, cfg, folder, k, noisy, force=False):
                          "MAE SBP": err[0], "MAE DBP": err[1],
                          "PPG features failed %": 100 * failed[:, 0].mean(),
                          "ECG features failed %": 100 * failed[:, len(PPG_FEATS)].mean()})
-    table = pd.DataFrame(rows)
+            for r in dict.fromkeys(part["groups"]):
+                m = part["groups"] == r
+                err = mae(part["Y"][m], p[m])
+                record_rows.append({"record": r, "noise": kind, "level": level, "target": target,
+                                    "model": name, "SBP": err[0], "DBP": err[1]})
+    table, records = pd.DataFrame(rows), pd.DataFrame(record_rows)
     table.to_csv(path, index=False)
-    return table
+    records.to_csv(records_path, index=False)
+    return table, records
 
 
 def cv_table(folds):
