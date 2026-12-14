@@ -42,6 +42,9 @@ single-modal PPG in cuffless BP estimation under motion artifacts?
   Edge Impulse.
 
 All thresholds and the final configuration were fixed before the run that produced the results.
+Two checks were added after these results were known and are marked as such in the notebook:
+the correlation of every feature with BP inside each record, and the gain from fusion on noisy
+windows per record.
 
 ## Configurations
 
@@ -66,6 +69,7 @@ src/models.py               network
 src/train.py                Random Forest and network training
 src/evaluate.py             MAE, Bland-Altman, timing, figures
 src/experiments.py          cross-validation, fusion test, noise test, ablation
+src/checks.py               later checks: fusion under noise, features against BP
 src/deploy.py               TFLite conversion
 notebooks/colab_main.ipynb  runs all stages
 results/                    committed tables and figures
